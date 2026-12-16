@@ -12,7 +12,7 @@ try:
 except ImportError:
     gr = None
 
-from src.data import (fit_scaler, get_feature_columns, load_data, scale_dataframe)
+from src.data import ConditionNormalizer, load_data, pad_left
 from src.models import MODEL_NAMES, build_model
 
 os.environ.setdefault("GRADIO_ANALYTICS_ENABLED", "False")
@@ -36,36 +36,31 @@ def available_checkpoints(subset: str) -> list[str]:
 
 def predict_engine(subset: str, engine: int) -> pd.DataFrame:
     test = load_data(DATA_DIR / f"test_{subset}.txt")
-    train = load_data(DATA_DIR / f"train_{subset}.txt")
-    features = get_feature_columns(train)
-    scaler = fit_scaler(train, features)
-    test = scale_dataframe(test, scaler, features)
-
     engine_data = test[test["unit"] == engine].copy()
     if engine_data.empty:
         return pd.DataFrame(columns=["cycle", "RUL"])
 
-    values = engine_data[features].to_numpy(dtype=np.float32)
     device = torch.device("cpu")
     rows = []
-
     for model_key in available_checkpoints(subset):
         checkpoint = torch.load(CHECKPOINT_DIR / f"{subset}_{model_key}.pt",
                                 map_location=device, weights_only=True)
         window_size = int(checkpoint["window_size"])
-        model = build_model(model_key, len(features), window_size)
+        rul_clip = float(checkpoint["rul_clip"])
+        # Same preprocessing as in training, fitted on the training engines only.
+        normalizer = ConditionNormalizer.from_state_dict(checkpoint["normalizer"])
+        values = normalizer.transform(engine_data)
+        model = build_model(model_key, values.shape[1], window_size,
+                            hidden_size=int(checkpoint["hidden_size"]))
         model.load_state_dict(checkpoint["model_state"])
         model.eval()
 
-        predictions = []
-        for end in range(len(values)):
-            recent = values[max(0, end - window_size + 1):end + 1]
-            window = np.zeros((window_size, len(features)), dtype=np.float32)
-            window[-len(recent):] = recent
-            with torch.no_grad():
-                prediction = model(torch.from_numpy(window).unsqueeze(0)).item()
-            predictions.append(max(0.0, float(prediction)))
-        rows.append((MODEL_NAMES[model_key], predictions))
+        # One window ending at every observed cycle, left-padded at the start.
+        windows = np.stack([pad_left(values[:end + 1], window_size)
+                            for end in range(len(values))])
+        with torch.no_grad():
+            predictions = model(torch.from_numpy(windows)).numpy() * rul_clip
+        rows.append((MODEL_NAMES[model_key], np.maximum(predictions, 0.0).tolist()))
 
     result = pd.DataFrame({"cycle": engine_data["cycle"].to_numpy()})
     for display_name, predictions in rows:
