@@ -1,0 +1,20 @@
+services:
+  # Gradio demo on http://localhost:7860
+  demo:
+    build: .
+    image: rul-turbofan
+    ports:
+      - "7860:7860"
+
+  # Reproduce all experiments: 4 models x 4 subsets x 3 seeds, then tables, figures
+  # and demo models. Results are written back to the host folders.
+  #   docker compose run --rm train
+  train:
+    build: .
+    image: rul-turbofan
+    command: sh -c "python -m rul.run_all --seeds 0 1 2 --workers 2 && python -m rul.summarize"
+    volumes:
+      - ./results:/app/results
+      - ./checkpoints:/app/checkpoints
+      - ./models:/app/models
+    profiles: ["train"]
